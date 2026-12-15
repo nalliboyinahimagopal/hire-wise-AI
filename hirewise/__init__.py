@@ -1,0 +1,1 @@
+"""HireWise AI core package."""
