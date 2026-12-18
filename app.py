@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from hirewise.config import get_settings
+from hirewise.config import get_settings, save_ai_config_to_env
 from hirewise.database import (
     create_job,
     init_db,
@@ -18,7 +18,7 @@ from hirewise.database import (
     seed_default_jobs,
     update_hr_decision,
 )
-from hirewise.services.ai_screener import screen_job_candidates
+from hirewise.services.ai_screener import screen_job_candidates, test_ai_connection
 from hirewise.services.automation_service import (
     draft_recruitment_email,
     export_candidates_csv,
@@ -69,20 +69,130 @@ def _matching_sample_files(job: dict) -> list[Path]:
     return all_files
 
 
-def render_sidebar(jobs: list[dict]) -> tuple[dict | None, bool]:
-    """Render sidebar navigation, AI mode indicator, and new job creation form."""
+def render_sidebar(jobs: list[dict]) -> tuple[dict | None, bool, str, str, str]:
+    """Render sidebar navigation, external Groq/Gemini API key setup, and job creation form."""
     settings = get_settings()
+    default_provider = "gemini" if settings.ai_provider == "gemini" else "groq"
+    if "runtime_ai_provider" not in st.session_state:
+        st.session_state["runtime_ai_provider"] = default_provider
+    if "runtime_groq_key" not in st.session_state:
+        st.session_state["runtime_groq_key"] = settings.groq_api_key
+    if "runtime_groq_model" not in st.session_state:
+        st.session_state["runtime_groq_model"] = settings.groq_model
+    if "runtime_gemini_key" not in st.session_state:
+        st.session_state["runtime_gemini_key"] = settings.gemini_api_key
+    if "runtime_gemini_model" not in st.session_state:
+        st.session_state["runtime_gemini_model"] = settings.gemini_model
+
     st.sidebar.title("🧠 HireWise AI")
     st.sidebar.caption("Intelligent Candidate Screening & Recruitment Automation")
 
-    if settings.gemini_api_key:
-        st.sidebar.success(f"Gemini AI Key Detected ({settings.gemini_model})")
+    active_provider = st.session_state["runtime_ai_provider"]
+    active_saved_key = (
+        st.session_state["runtime_groq_key"]
+        if active_provider == "groq"
+        else st.session_state["runtime_gemini_key"]
+    )
+
+    with st.sidebar.expander("🔑 AI API Key Setup (Groq / Gemini)", expanded=not bool(active_saved_key)):
+        provider_label = st.radio(
+            "AI Provider",
+            ["Groq", "Gemini"],
+            index=0 if active_provider == "groq" else 1,
+            horizontal=True,
+        )
+        provider = provider_label.lower()
+        st.session_state["runtime_ai_provider"] = provider
+
+        if provider == "groq":
+            st.caption("Paste your Groq key here (or in `.env`) from [Groq Console](https://console.groq.com/keys).")
+            saved_key = st.session_state["runtime_groq_key"]
+            saved_model = st.session_state["runtime_groq_model"]
+            model_choices = [
+                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant",
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+            ]
+            placeholder = "gsk_..."
+        else:
+            st.caption("Paste your Gemini key here (or in `.env`) from [Google AI Studio](https://aistudio.google.com/).")
+            saved_key = st.session_state["runtime_gemini_key"]
+            saved_model = st.session_state["runtime_gemini_model"]
+            model_choices = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+            placeholder = "AIza..."
+
+        api_key_input = st.text_input(
+            f"{provider_label} API Key",
+            value=saved_key,
+            type="password",
+            placeholder=placeholder,
+            key=f"sidebar_{provider}_key_input",
+        )
+        if saved_model and saved_model not in model_choices:
+            model_choices.insert(0, saved_model)
+        selected_model = st.selectbox(
+            f"{provider_label} Model",
+            model_choices,
+            index=model_choices.index(saved_model) if saved_model in model_choices else 0,
+            key=f"sidebar_{provider}_model_select",
+        )
+
+        c1, c2 = st.columns(2)
+        if c1.button("Apply Key", use_container_width=True):
+            if provider == "groq":
+                st.session_state["runtime_groq_key"] = api_key_input.strip()
+                st.session_state["runtime_groq_model"] = selected_model
+            else:
+                st.session_state["runtime_gemini_key"] = api_key_input.strip()
+                st.session_state["runtime_gemini_model"] = selected_model
+            st.success(f"Applied {provider_label} key for this session.")
+            st.rerun()
+
+        if c2.button("Save to .env", use_container_width=True):
+            save_ai_config_to_env(provider, api_key_input, selected_model)
+            if provider == "groq":
+                st.session_state["runtime_groq_key"] = api_key_input.strip()
+                st.session_state["runtime_groq_model"] = selected_model
+            else:
+                st.session_state["runtime_gemini_key"] = api_key_input.strip()
+                st.session_state["runtime_gemini_model"] = selected_model
+            st.success(f"Saved {provider_label} key to .env!")
+            st.rerun()
+
+        c3, c4 = st.columns(2)
+        if c3.button("Test Key", use_container_width=True):
+            ok, msg = test_ai_connection(provider, api_key_input or saved_key, selected_model)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
+
+        if c4.button("Reload .env", use_container_width=True):
+            reloaded = get_settings()
+            st.session_state["runtime_ai_provider"] = "gemini" if reloaded.ai_provider == "gemini" else "groq"
+            st.session_state["runtime_groq_key"] = reloaded.groq_api_key
+            st.session_state["runtime_groq_model"] = reloaded.groq_model
+            st.session_state["runtime_gemini_key"] = reloaded.gemini_api_key
+            st.session_state["runtime_gemini_model"] = reloaded.gemini_model
+            st.rerun()
+
+    effective_key = api_key_input.strip() or saved_key
+    effective_model = selected_model or saved_model
+    if provider == "groq":
+        st.session_state["runtime_groq_key"] = effective_key
+        st.session_state["runtime_groq_model"] = effective_model
     else:
-        st.sidebar.info("No GEMINI_API_KEY in .env — using Offline Keyword Engine")
+        st.session_state["runtime_gemini_key"] = effective_key
+        st.session_state["runtime_gemini_model"] = effective_model
+
+    if effective_key:
+        st.sidebar.success(f"{provider_label} AI Key Ready ({effective_model})")
+    else:
+        st.sidebar.info(f"No {provider_label} Key — using Offline Keyword Engine")
 
     prefer_ai = st.sidebar.toggle(
-        "Use Gemini AI when key is configured",
-        value=bool(settings.gemini_api_key),
+        f"Use {provider_label} AI when key is configured",
+        value=bool(effective_key),
     )
 
     st.sidebar.divider()
@@ -130,7 +240,7 @@ def render_sidebar(jobs: list[dict]) -> tuple[dict | None, bool]:
                     st.success(f"Created job: {title}")
                     st.rerun()
 
-    return selected_job, prefer_ai
+    return selected_job, prefer_ai, provider, effective_key, effective_model
 
 
 def render_kpis(candidates: list[dict]) -> None:
@@ -156,7 +266,14 @@ def render_kpis(candidates: list[dict]) -> None:
     col4.metric("Average Score", f"{avg_score} / 100")
 
 
-def render_upload_and_screen_tab(job: dict, candidates: list[dict], prefer_ai: bool) -> None:
+def render_upload_and_screen_tab(
+    job: dict,
+    candidates: list[dict],
+    prefer_ai: bool,
+    provider: str,
+    api_key: str,
+    model_name: str,
+) -> None:
     """Render job overview, resume upload, sample data loader, and screening triggers."""
     with st.container(border=True):
         st.subheader(f"{job['title']} — {job['department']}")
@@ -223,7 +340,14 @@ def render_upload_and_screen_tab(job: dict, candidates: list[dict], prefer_ai: b
             disabled=unscreened_count == 0,
         ):
             with st.spinner("Screening candidate resumes..."):
-                results = screen_job_candidates(job["id"], force_rescreen=False, prefer_ai=prefer_ai)
+                results = screen_job_candidates(
+                    job["id"],
+                    force_rescreen=False,
+                    prefer_ai=prefer_ai,
+                    api_key_override=api_key,
+                    model_override=model_name,
+                    provider_override=provider,
+                )
             st.success(f"Screened {len(results)} candidate(s)!")
             st.rerun()
 
@@ -233,7 +357,14 @@ def render_upload_and_screen_tab(job: dict, candidates: list[dict], prefer_ai: b
             disabled=len(candidates) == 0,
         ):
             with st.spinner("Re-screening all candidates..."):
-                results = screen_job_candidates(job["id"], force_rescreen=True, prefer_ai=prefer_ai)
+                results = screen_job_candidates(
+                    job["id"],
+                    force_rescreen=True,
+                    prefer_ai=prefer_ai,
+                    api_key_override=api_key,
+                    model_override=model_name,
+                    provider_override=provider,
+                )
             st.success(f"Re-screened {len(results)} candidate(s)!")
             st.rerun()
 
@@ -388,7 +519,14 @@ def render_deep_dive_tab(candidates: list[dict]) -> None:
         st.text(cand["extracted_text"])
 
 
-def render_automation_tab(job: dict, candidates: list[dict], prefer_ai: bool) -> None:
+def render_automation_tab(
+    job: dict,
+    candidates: list[dict],
+    prefer_ai: bool,
+    provider: str,
+    api_key: str,
+    model_name: str,
+) -> None:
     """Render interview question generator, automated email sender/log, and CSV export."""
     screened = [c for c in candidates if c.get("screening_id") is not None]
     if not screened:
@@ -418,7 +556,14 @@ def render_automation_tab(job: dict, candidates: list[dict], prefer_ai: bool) ->
 
     if st.button("Generate 5 Tailored Interview Questions", type="primary"):
         with st.spinner("Generating role-specific interview questions..."):
-            questions, mode = generate_interview_questions(q_cand, job, prefer_ai=prefer_ai)
+            questions, mode = generate_interview_questions(
+                q_cand,
+                job,
+                prefer_ai=prefer_ai,
+                api_key_override=api_key,
+                model_override=model_name,
+                provider_override=provider,
+            )
         st.success(f"Generated {len(questions)} questions using {mode}.")
         st.rerun()
 
@@ -513,7 +658,7 @@ def render_automation_tab(job: dict, candidates: list[dict], prefer_ai: bool) ->
 def main() -> None:
     """Main Streamlit page entry point."""
     jobs = list_jobs()
-    selected_job, prefer_ai = render_sidebar(jobs)
+    selected_job, prefer_ai, provider, api_key, model_name = render_sidebar(jobs)
 
     st.title("HireWise AI — Recruitment Automation Dashboard")
     if not selected_job:
@@ -533,13 +678,13 @@ def main() -> None:
         ]
     )
     with tab1:
-        render_upload_and_screen_tab(selected_job, candidates, prefer_ai)
+        render_upload_and_screen_tab(selected_job, candidates, prefer_ai, provider, api_key, model_name)
     with tab2:
         render_leaderboard_tab(candidates)
     with tab3:
         render_deep_dive_tab(candidates)
     with tab4:
-        render_automation_tab(selected_job, candidates, prefer_ai)
+        render_automation_tab(selected_job, candidates, prefer_ai, provider, api_key, model_name)
 
 
 if __name__ == "__main__":

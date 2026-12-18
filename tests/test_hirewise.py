@@ -144,3 +144,29 @@ def test_automation_questions_email_and_csv(isolated_env: tuple[Path, Path, Path
     csv_text = export_candidates_csv(list_candidates_for_job(mech_job["id"], db_path=db_path)).decode("utf-8-sig")
     assert "Rohan Deshmukh" in csv_text
     assert "Shortlisted" in csv_text
+
+
+def test_save_ai_config_to_env_preserves_other_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hirewise.config import save_ai_config_to_env
+    from hirewise.services.ai_screener import test_ai_connection
+
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.setenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "AI_PROVIDER=groq\nGROQ_API_KEY=\nSMTP_HOST=smtp.gmail.com\nEMAIL_DEMO_MODE=true\n",
+        encoding="utf-8",
+    )
+
+    save_ai_config_to_env("groq", "gsk_test_123", "llama-3.3-70b-versatile", env_path=env_file)
+    content = env_file.read_text(encoding="utf-8")
+    assert "SMTP_HOST=smtp.gmail.com" in content
+    assert "EMAIL_DEMO_MODE=true" in content
+    assert "AI_PROVIDER=groq" in content
+    assert "GROQ_API_KEY=gsk_test_123" in content
+    assert "GROQ_MODEL=llama-3.3-70b-versatile" in content
+
+    ok, msg = test_ai_connection("groq", "")
+    assert ok is False
+    assert "Groq API key" in msg

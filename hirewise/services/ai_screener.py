@@ -210,18 +210,9 @@ def score_candidate_offline(resume_text: str, job: dict[str, Any]) -> dict[str, 
     return data
 
 
-def score_candidate_with_gemini(
-    resume_text: str,
-    job: dict[str, Any],
-    api_key: str,
-    model_name: str,
-) -> dict[str, Any]:
-    """Evaluate a candidate against a job using Google Gemini structured JSON output."""
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
-    prompt = f"""
+def _build_screening_prompt(resume_text: str, job: dict[str, Any]) -> str:
+    """Build a shared, bias-free candidate evaluation prompt for LLM providers."""
+    return f"""
 You are an objective, bias-free technical recruiter evaluating a candidate resume against a job opening.
 Ignore demographic attributes (name, gender, age, location) and evaluate strictly on skills, experience, projects, and education.
 
@@ -236,11 +227,74 @@ JOB OPENING:
 CANDIDATE RESUME:
 {resume_text[:12000]}
 
-Return a fair, realistic JSON assessment:
+Return ONLY a valid JSON object with these exact keys:
+{{
+  "overall_score": <number 0-100>,
+  "skills_score": <number 0-100>,
+  "experience_score": <number 0-100>,
+  "education_score": <number 0-100>,
+  "matched_skills": [<strings>],
+  "missing_skills": [<strings>],
+  "strengths": [<strings>],
+  "red_flags": [<strings>],
+  "recommendation": "Shortlist" | "Hold" | "Reject",
+  "ai_summary": "<2-3 clear sentences explaining the score and fit>"
+}}
+
+Rules:
 - recommendation must be "Shortlist" (>=72 overall), "Hold" (45-71), or "Reject" (<45).
 - matched_skills and missing_skills must reference the job's required/preferred skills accurately.
-- ai_summary must be 2-3 clear sentences explaining the score and fit.
 """.strip()
+
+
+def score_candidate_with_groq(
+    resume_text: str,
+    job: dict[str, Any],
+    api_key: str,
+    model_name: str,
+) -> dict[str, Any]:
+    """Evaluate a candidate against a job using Groq AI JSON mode."""
+    from groq import Groq
+
+    client = Groq(api_key=api_key)
+    prompt = _build_screening_prompt(resume_text, job)
+
+    response = client.chat.completions.create(
+        model=model_name or "llama-3.3-70b-versatile",
+        messages=[
+            {
+                "role": "system",
+                "content": "You are a technical recruitment evaluator. Always output valid JSON matching the requested schema.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.2,
+    )
+
+    raw_text = (response.choices[0].message.content or "").strip()
+    if not raw_text:
+        raise ValueError("Empty response returned by Groq API.")
+
+    parsed = json.loads(raw_text)
+    validated = ScreeningOutput.model_validate(parsed)
+    data = validated.model_dump()
+    data["scoring_mode"] = f"Groq AI ({model_name})"
+    return data
+
+
+def score_candidate_with_gemini(
+    resume_text: str,
+    job: dict[str, Any],
+    api_key: str,
+    model_name: str,
+) -> dict[str, Any]:
+    """Evaluate a candidate against a job using Google Gemini structured JSON output."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    prompt = _build_screening_prompt(resume_text, job)
 
     response = client.models.generate_content(
         model=model_name,
@@ -259,28 +313,119 @@ Return a fair, realistic JSON assessment:
     parsed = json.loads(raw_text)
     validated = ScreeningOutput.model_validate(parsed)
     data = validated.model_dump()
-    data["scoring_mode"] = "Gemini AI"
+    data["scoring_mode"] = f"Gemini AI ({model_name})"
     return data
+
+
+def test_groq_connection(api_key: str, model_name: str = "llama-3.3-70b-versatile") -> tuple[bool, str]:
+    """Run a minimal Groq API request to verify that the user's API key works."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        return False, "Please enter a Groq API key first."
+    try:
+        from groq import Groq
+
+        client = Groq(api_key=clean_key)
+        model = model_name.strip() or "llama-3.3-70b-versatile"
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with OK only."}],
+            max_tokens=10,
+            temperature=0.0,
+        )
+        reply = (response.choices[0].message.content or "").strip()
+        return True, f"Connected successfully to Groq ({model}) — reply: {reply or 'OK'}"
+    except Exception as exc:
+        return False, f"Groq connection failed: {exc}"
+
+
+def test_gemini_connection(api_key: str, model_name: str = "gemini-2.5-flash") -> tuple[bool, str]:
+    """Run a minimal Gemini API request to verify that the user's API key works."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        return False, "Please enter a Gemini API key first."
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=clean_key)
+        response = client.models.generate_content(
+            model=model_name.strip() or "gemini-2.5-flash",
+            contents="Reply with OK only.",
+        )
+        reply = (response.text or "").strip()
+        return True, f"Connected successfully to Gemini ({model_name}) — reply: {reply or 'OK'}"
+    except Exception as exc:
+        return False, f"Gemini connection failed: {exc}"
+
+
+def test_ai_connection(provider: str, api_key: str, model_name: str = "") -> tuple[bool, str]:
+    """Verify connectivity for the selected AI provider ('groq' or 'gemini')."""
+    if provider.strip().lower() == "gemini":
+        return test_gemini_connection(api_key, model_name or "gemini-2.5-flash")
+    return test_groq_connection(api_key, model_name or "llama-3.3-70b-versatile")
+
+
+def _resolve_provider_and_key(
+    provider_override: str | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve active AI provider, API key, and model from overrides or .env settings."""
+    settings = get_settings()
+    provider = (provider_override or settings.ai_provider or "groq").strip().lower()
+    override_key = (api_key_override or "").strip()
+
+    if provider == "auto":
+        if settings.groq_api_key:
+            provider = "groq"
+        elif settings.gemini_api_key:
+            provider = "gemini"
+        else:
+            provider = "groq"
+
+    if provider == "gemini":
+        key = override_key or settings.gemini_api_key
+        model = (model_override or "").strip() or settings.gemini_model
+        return "gemini", key, model
+
+    key = override_key or settings.groq_api_key
+    model = (model_override or "").strip() or settings.groq_model
+    return "groq", key, model
 
 
 def screen_candidate(
     candidate: dict[str, Any],
     job: dict[str, Any],
     prefer_ai: bool = True,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+    provider_override: str | None = None,
 ) -> dict[str, Any]:
-    """Screen a single candidate, using Gemini AI if configured or falling back offline."""
-    settings = get_settings()
-    if prefer_ai and settings.gemini_api_key:
+    """Screen a single candidate using Groq/Gemini AI if configured, else offline fallback."""
+    provider, effective_key, effective_model = _resolve_provider_and_key(
+        provider_override=provider_override,
+        api_key_override=api_key_override,
+        model_override=model_override,
+    )
+
+    if prefer_ai and effective_key:
         try:
-            return score_candidate_with_gemini(
+            if provider == "gemini":
+                return score_candidate_with_gemini(
+                    resume_text=candidate["extracted_text"],
+                    job=job,
+                    api_key=effective_key,
+                    model_name=effective_model,
+                )
+            return score_candidate_with_groq(
                 resume_text=candidate["extracted_text"],
                 job=job,
-                api_key=settings.gemini_api_key,
-                model_name=settings.gemini_model,
+                api_key=effective_key,
+                model_name=effective_model,
             )
         except Exception as exc:
             fallback = score_candidate_offline(candidate["extracted_text"], job)
-            fallback["ai_summary"] += f" (Gemini fallback triggered: {exc})"
+            fallback["ai_summary"] += f" ({provider.title()} fallback triggered: {exc})"
             return fallback
 
     return score_candidate_offline(candidate["extracted_text"], job)
@@ -291,6 +436,9 @@ def screen_job_candidates(
     force_rescreen: bool = False,
     prefer_ai: bool = True,
     db_path: Path | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+    provider_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """Screen all unscreened (or all, if force_rescreen) candidates for a given job."""
     job = get_job(job_id, db_path=db_path)
@@ -303,7 +451,14 @@ def screen_job_candidates(
     for candidate in candidates:
         if candidate.get("screening_id") is not None and not force_rescreen:
             continue
-        result = screen_candidate(candidate, job, prefer_ai=prefer_ai)
+        result = screen_candidate(
+            candidate,
+            job,
+            prefer_ai=prefer_ai,
+            api_key_override=api_key_override,
+            model_override=model_override,
+            provider_override=provider_override,
+        )
         save_screening(candidate["id"], job_id, result, db_path=db_path)
         screened_results.append(
             {

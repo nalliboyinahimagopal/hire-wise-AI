@@ -63,14 +63,16 @@ From inside `c:\NANI YADAV`:
 
 Open the URL printed in the terminal (usually `http://localhost:8501`).
 
-### 2. Enable Google Gemini AI (Optional — Works Offline Too!)
-1. Get a free API key from [Google AI Studio](https://aistudio.google.com/).
-2. Open `.env` and paste your key:
+### 2. Enable Groq AI (or Gemini AI) — Works Offline Too!
+1. Get a free Groq API key from [Groq Console](https://console.groq.com/keys).
+2. **Option A (In the Browser UI — Easiest):** Open **🔑 AI API Key Setup (Groq / Gemini)** in the Streamlit sidebar, keep **Groq** selected, paste your key (`gsk_...`), pick a model (e.g., `llama-3.3-70b-versatile`), and click **Test Key** / **Save to `.env`**.
+3. **Option B (Externally via `.env`):** Open `.env` and paste your key:
    ```env
-   GEMINI_API_KEY=your_api_key_here
-   GEMINI_MODEL=gemini-2.5-flash
+   AI_PROVIDER=groq
+   GROQ_API_KEY=your_groq_api_key_here
+   GROQ_MODEL=llama-3.3-70b-versatile
    ```
-3. Restart Streamlit (or reload the page). If no key is provided, HireWise AI automatically uses its **Offline Keyword Engine**.
+   Then click **Reload `.env`** in the sidebar (or refresh the page). If no key is provided, HireWise AI automatically uses its **Offline Keyword Engine**.
 
 ### 3. Enable Real Gmail Sending (Optional)
 By default, `EMAIL_DEMO_MODE=true` logs every invitation/rejection email safely in SQLite (`Email Activity Log`) without sending real external emails. To send real emails via Gmail:

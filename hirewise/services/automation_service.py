@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from hirewise.config import get_settings
 from hirewise.database import log_email, save_interview_questions, update_hr_decision
+from hirewise.services.ai_screener import _resolve_provider_and_key
 
 
 class QuestionList(BaseModel):
@@ -47,19 +48,21 @@ def generate_interview_questions(
     job: dict[str, Any],
     prefer_ai: bool = True,
     db_path: Path | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+    provider_override: str | None = None,
 ) -> tuple[list[str], str]:
     """Generate 5 tailored interview questions for a candidate and persist them in SQLite."""
-    settings = get_settings()
+    provider, effective_key, effective_model = _resolve_provider_and_key(
+        provider_override=provider_override,
+        api_key_override=api_key_override,
+        model_override=model_override,
+    )
     mode = "Offline Template Engine"
     questions: list[str] | None = None
 
-    if prefer_ai and settings.gemini_api_key:
-        try:
-            from google import genai
-            from google.genai import types
-
-            client = genai.Client(api_key=settings.gemini_api_key)
-            prompt = f"""
+    if prefer_ai and effective_key:
+        prompt = f"""
 Generate 5 concise, high-signal interview questions (3 technical, 1 gap-probing, 1 behavioral)
 for the candidate below applying for the role "{job.get('title')}" ({job.get('department')}).
 
@@ -67,20 +70,50 @@ Matched Skills: {', '.join(candidate.get('matched_skills') or [])}
 Missing Skills: {', '.join(candidate.get('missing_skills') or [])}
 Resume Excerpt:
 {str(candidate.get('extracted_text', ''))[:5000]}
+
+Return ONLY a valid JSON object with key "questions" containing a list of 5 strings:
+{{"questions": ["...", "...", "...", "...", "..."]}}
 """.strip()
 
-            response = client.models.generate_content(
-                model=settings.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=QuestionList,
+        try:
+            if provider == "gemini":
+                from google import genai
+                from google.genai import types
+
+                client = genai.Client(api_key=effective_key)
+                response = client.models.generate_content(
+                    model=effective_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=QuestionList,
+                        temperature=0.3,
+                    ),
+                )
+                raw_json = (response.text or "").strip()
+                parsed = QuestionList.model_validate(json.loads(raw_json))
+                questions = parsed.questions[:5]
+                mode = f"Gemini AI ({effective_model})"
+            else:
+                from groq import Groq
+
+                client = Groq(api_key=effective_key)
+                response = client.chat.completions.create(
+                    model=effective_model or "llama-3.3-70b-versatile",
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a technical interviewer. Output valid JSON only.",
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                    response_format={"type": "json_object"},
                     temperature=0.3,
-                ),
-            )
-            parsed = QuestionList.model_validate(json.loads((response.text or "").strip()))
-            questions = parsed.questions[:5]
-            mode = "Gemini AI"
+                )
+                raw_json = (response.choices[0].message.content or "").strip()
+                parsed = QuestionList.model_validate(json.loads(raw_json))
+                questions = parsed.questions[:5]
+                mode = f"Groq AI ({effective_model})"
         except Exception:
             questions = None
 
